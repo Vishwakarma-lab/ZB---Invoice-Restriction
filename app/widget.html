@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <!-- <script src="https://js.zohostatic.com/zohofinance/v1/zf_sdk.js"></script> -->
+  <script src="https://static.zohocdn.com/zohofinance/v1.0/zf_sdk.js"></script>
+
+</head>
+<body>
+<script>
+const API = 'https://www.zohoapis.in/books/v3'; // change for your data centre
+const CONNECTION = 'zbooks';
+
+
+ZFAPPS.extension.init().then(function (App) {
+  App.instance.on('ON_INVOICE_PRE_SAVE', checkStock);
+});
+
+async function apiGet(path, orgId) {
+  const res = await ZFAPPS.request({
+    url: API + path,
+    method: 'GET',
+    url_query: [{ key: 'organization_id', value: orgId }],
+    connection_link_name: CONNECTION
+  });
+  const body = JSON.parse(res.data.body);
+  if (body.code !== 0) throw new Error(body.message);
+  return body;
+}
+
+// total quantity per item, so repeated lines are added together
+function totals(lines) {
+  const qty = {};
+  (lines || []).forEach(function (l) {
+    if (l.item_id) qty[l.item_id] = (qty[l.item_id] || 0) + Number(l.quantity || 0);
+  });
+  return qty;
+}
+
+async function notify(message) {
+  await ZFAPPS.invoke('SHOW_NOTIFICATION', { type: 'error', message: message });
+}
+
+async function checkStock() {
+  try {
+    const { invoice } = await ZFAPPS.get('invoice');
+    const { organization } = await ZFAPPS.get('organization');
+    const orgId = organization.organization_id;
+
+    // when editing, the saved quantity has already left stock
+    let previous = {};
+    if (invoice.invoice_id) {
+      const saved = (await apiGet('/invoices/' + invoice.invoice_id, orgId)).invoice;
+      if (saved.status !== 'draft' && saved.status !== 'void') {
+        previous = totals(saved.line_items);
+      }
+    }
+
+    const wanted = totals(invoice.line_items);
+    const errors = [];
+
+    for (const id of Object.keys(wanted)) {
+      const item = (await apiGet('/items/' + id, orgId)).item;
+      if (item.item_type !== 'inventory') continue;
+
+      const available = Number(item.stock_on_hand || 0) + (previous[id] || 0);
+      if (wanted[id] > available) {
+        errors.push(item.name + ': available ' + available + ', entered ' + wanted[id]);
+      }
+    }
+
+    if (errors.length) {
+      await notify('Insufficient stock. ' + errors.join('; '));
+      return { prevent_save: true };
+    }
+    return { prevent_save: false };
+  } catch (e) {
+    console.error(e);
+    await notify('Stock check failed, invoice not saved. Please try again.');
+    return { prevent_save: true };
+  }
+}
+</script>
+</body>
+</html>
